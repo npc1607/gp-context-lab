@@ -26,10 +26,15 @@ type StrategyResult struct {
 	SuiteDCacheReadTokens  int     `json:"suite_d_cache_read_tokens"`
 	SuiteDCacheHitRatio    float64 `json:"suite_d_cache_hit_ratio"`
 	SuiteDAnthropicCost    float64 `json:"suite_d_anthropic_cost"`
+	SuiteDOpenAICost       float64 `json:"suite_d_openai_cost"`
 	SuiteDCostVsB0         float64 `json:"suite_d_cost_reduction_vs_b0"`
+	SuiteDOpenAICostVsB0   float64 `json:"suite_d_openai_cost_reduction_vs_b0"`
 	HasSuiteD              bool    `json:"has_suite_d"`
 	OverallRecall          float64 `json:"overall_recall"`
 	MeanRedundancy         float64 `json:"mean_redundancy"`
+
+	TotalEpochSwitches int `json:"total_epoch_switches"`
+	NegROISwitches     int `json:"neg_roi_switches"`
 
 	TotalInputTokens       int     `json:"total_input_tokens"`
 	TotalLCPTokens         int     `json:"total_lcp_tokens"`
@@ -51,13 +56,14 @@ type StrategyResult struct {
 
 // ComputeRelativeCosts fills token and cost reduction vs B0 across all strategy results.
 func ComputeRelativeCosts(results []StrategyResult) {
-	var b0Anthropic, b0OpenAI, b0SuiteD float64
+	var b0Anthropic, b0OpenAI, b0SuiteD, b0SuiteDOAI float64
 	var b0Tokens int
 	for _, r := range results {
 		if r.Strategy == "B0" {
 			b0Anthropic = r.AnthropicCostIndex
 			b0OpenAI = r.OpenAICostIndex
 			b0SuiteD = r.SuiteDAnthropicCost
+			b0SuiteDOAI = r.SuiteDOpenAICost
 			b0Tokens = r.TotalInputTokens
 			break
 		}
@@ -73,6 +79,9 @@ func ComputeRelativeCosts(results []StrategyResult) {
 		results[i].OpenAICostVsB0 = 1.0 - results[i].OpenAICostIndex/b0OpenAI
 		if b0SuiteD > 0 {
 			results[i].SuiteDCostVsB0 = 1.0 - results[i].SuiteDAnthropicCost/b0SuiteD
+		}
+		if b0SuiteDOAI > 0 {
+			results[i].SuiteDOpenAICostVsB0 = 1.0 - results[i].SuiteDOpenAICost/b0SuiteDOAI
 		}
 	}
 }
@@ -132,12 +141,13 @@ func (r *StrategyResult) AggregateSuiteMetrics(latencies []float64) {
 
 // PrintTable writes a formatted comparison table and Go/No-Go gate check to w.
 func PrintTable(w io.Writer, results []StrategyResult) {
-	fmt.Fprintln(w, "====================================================================================================================================================")
-	fmt.Fprintf(w, "%-10s | %-7s | %-7s | %-7s | %-7s | %-7s | %-7s | %-7s | %-8s | %-8s | %-8s | %-7s\n",
-		"Strategy", "SuiteA%", "Bridge%", "SuiteB%", "Contam%", "SuiteC%", "SuiteD%", "TokDrop", "CacheHit%", "CostDrop", "D-CostDp", "p95(ms)")
-	fmt.Fprintln(w, "----------------------------------------------------------------------------------------------------------------------------------------------------")
+	fmt.Fprintln(w, "==========================================================================================================================================================================")
+	fmt.Fprintf(w, "%-14s | %-7s | %-7s | %-7s | %-7s | %-7s | %-7s | %-7s | %-8s | %-8s | %-8s | %-8s | %-6s | %-7s\n",
+		"Strategy", "SuiteA%", "Bridge%", "SuiteB%", "Contam%", "SuiteC%", "SuiteD%", "TokDrop", "CacheHit%", "CostDrop", "OAI-Dp", "D-CostDp", "Neg/Sw", "p95(ms)")
+	fmt.Fprintln(w, "--------------------------------------------------------------------------------------------------------------------------------------------------------------------------")
 	for _, r := range results {
-		fmt.Fprintf(w, "%-10s | %6.1f%% | %6.1f%% | %6.1f%% | %6.1f%% | %6.1f%% | %6.1f%% | %6.1f%% | %7.1f%% | %7.1f%% | %7.1f%% | %7.2f\n",
+		swStr := fmt.Sprintf("%d/%d", r.NegROISwitches, r.TotalEpochSwitches)
+		fmt.Fprintf(w, "%-14s | %6.1f%% | %6.1f%% | %6.1f%% | %6.1f%% | %6.1f%% | %6.1f%% | %6.1f%% | %7.1f%% | %7.1f%% | %7.1f%% | %7.1f%% | %6s | %7.2f\n",
 			r.Strategy,
 			r.SuiteAMultihopRecall*100,
 			r.SuiteABridgeComplete*100,
@@ -148,11 +158,13 @@ func PrintTable(w io.Writer, results []StrategyResult) {
 			r.TokenDropVsB0*100,
 			r.SimulatedCacheHitRatio*100,
 			r.AnthropicCostVsB0*100,
+			r.OpenAICostVsB0*100,
 			r.SuiteDCostVsB0*100,
+			swStr,
 			r.LatencyP95Ms,
 		)
 	}
-	fmt.Fprintln(w, "====================================================================================================================================================")
+	fmt.Fprintln(w, "==========================================================================================================================================================================")
 	printGoNoGo(w, results)
 }
 
@@ -211,6 +223,25 @@ func printGoNoGo(w io.Writer, results []StrategyResult) {
 	}
 	fmt.Fprintf(w, "  %s Context Build p95 <= 30.00ms (actual %.2fms)\n",
 		mark(passLatency), target.LatencyP95Ms)
+
+	// Print docs/08 adaptive Epoch & heavy-hitter gate comparison if E4-Apex or E4-Mass is present.
+	cand, hasCand := byName["E4-Apex"]
+	if !hasCand {
+		cand, hasCand = byName["E4-Mass"]
+	}
+	if hasCand && hasA {
+		passNeg := cand.NegROISwitches == 0
+		passHitUp := cand.SimulatedCacheHitRatio >= a.SimulatedCacheHitRatio || cand.AnthropicCostVsB0 > a.AnthropicCostVsB0
+		passCostUp := cand.AnthropicCostVsB0 > a.AnthropicCostVsB0
+		passRecUp := !cand.HasSuiteD || cand.SuiteDRecall >= a.SuiteDRecall
+		passP95 := cand.LatencyP95Ms <= 5.0
+		fmt.Fprintf(w, "\nAdaptive Gate Check (%s vs E4-A):\n", cand.Strategy)
+		fmt.Fprintf(w, "  %s Neg-ROI Epoch Switches == 0 (actual %d vs E4-A %d)\n", mark(passNeg), cand.NegROISwitches, a.NegROISwitches)
+		fmt.Fprintf(w, "  %s CostDrop > E4-A (%.1f%% vs %.1f%%) & CacheHit (%.1f%% vs %.1f%%)\n",
+			mark(passCostUp && passHitUp), cand.AnthropicCostVsB0*100, a.AnthropicCostVsB0*100, cand.SimulatedCacheHitRatio*100, a.SimulatedCacheHitRatio*100)
+		fmt.Fprintf(w, "  %s SuiteD Recall >= E4-A (%.1f%% vs %.1f%%) & p95 <= 5.00ms (%.2fms)\n",
+			mark(passRecUp && passP95), cand.SuiteDRecall*100, a.SuiteDRecall*100, cand.LatencyP95Ms)
+	}
 }
 
 // WriteJSON persists full StrategyResult slice to path (creating parent directories if needed).

@@ -14,20 +14,24 @@ import (
 )
 
 type expVariant struct {
-	name         string
-	useGraph     bool
-	useHeat      bool
-	useBM25      bool
-	useMMR       bool
-	useKDPP      bool
-	useLedger    bool
-	useACTR      bool
-	useEpochMask bool
-	recallLast   bool // E4-B puts working set after epoch-frozen recent window
-	useSurprisal bool // E5 negative control
+	name              string
+	useGraph          bool
+	useHeat           bool
+	useBM25           bool
+	useMMR            bool
+	useKDPP           bool
+	useLedger         bool
+	useACTR           bool
+	useEpochMask      bool
+	cleanEpochWindow  bool // Fix mid-epoch double-break bug (single append-only commit per epoch)
+	useSkiRentalGate  bool // Ski-Rental break-even + Lyapunov spatial pressure gate
+	useMassClock      bool // Lebesgue token-mass clock instead of fixed turn stride
+	useHeavyAdmission bool // Pre-cache heavy-hitter folding + query-salient oversized passage recall
+	recallLast        bool // E4-B puts working set after epoch-frozen recent window
+	useSurprisal      bool // E5 negative control
 }
 
-// ExperimentalStrategy implements E1..E5 cleanly via parameterized pipeline toggles.
+// ExperimentalStrategy implements E1..E5 and adaptive E4 variants via parameterized pipeline toggles.
 type ExperimentalStrategy struct {
 	cfg          Config
 	variant      expVariant
@@ -55,6 +59,20 @@ type ExperimentalStrategy struct {
 	lastWSChosen []algo.Candidate
 	lastWSText   string
 	lastWSToks   int
+
+	// Adaptive Epoch state & audit counters.
+	epochCommitStart   int
+	epochCounter       int
+	cumEvictRent       float64
+	prevRecentStart    int
+	prevFreezeBoundary int
+	prevRecentToks     int
+	prevWSToks         int
+	prevBuiltTurns     int
+
+	// Closed-loop API input_tokens calibration & frozen/hysteresis heavy-hitter map.
+	calibrator  TokenCalibrator
+	heavyFolded map[int]bool
 }
 
 func NewE1MMR(cfg Config) *ExperimentalStrategy {
@@ -77,6 +95,18 @@ func NewE4A(cfg Config) *ExperimentalStrategy {
 }
 func NewE4B(cfg Config) *ExperimentalStrategy {
 	return newExp(cfg, expVariant{name: "E4-B", useGraph: true, useBM25: true, useMMR: true, useLedger: true, useACTR: true, useEpochMask: true, recallLast: true})
+}
+func NewE4Clean(cfg Config) *ExperimentalStrategy {
+	return newExp(cfg, expVariant{name: "E4-Clean", useGraph: true, useBM25: true, useMMR: true, useLedger: true, useACTR: true, useEpochMask: true, cleanEpochWindow: true})
+}
+func NewE4Gate(cfg Config) *ExperimentalStrategy {
+	return newExp(cfg, expVariant{name: "E4-Gate", useGraph: true, useBM25: true, useMMR: true, useLedger: true, useACTR: true, useEpochMask: true, cleanEpochWindow: true, useSkiRentalGate: true})
+}
+func NewE4Mass(cfg Config) *ExperimentalStrategy {
+	return newExp(cfg, expVariant{name: "E4-Mass", useGraph: true, useBM25: true, useMMR: true, useLedger: true, useACTR: true, useEpochMask: true, cleanEpochWindow: true, useSkiRentalGate: true, useMassClock: true})
+}
+func NewE4Apex(cfg Config) *ExperimentalStrategy {
+	return newExp(cfg, expVariant{name: "E4-Apex", useGraph: true, useBM25: true, useMMR: true, useLedger: true, useACTR: true, useEpochMask: true, cleanEpochWindow: true, useSkiRentalGate: true, useMassClock: true, useHeavyAdmission: true})
 }
 func NewE5Surprisal(cfg Config) *ExperimentalStrategy {
 	return newExp(cfg, expVariant{name: "E5", useGraph: true, useBM25: true, useMMR: true, useSurprisal: true})
@@ -115,6 +145,60 @@ func (s *ExperimentalStrategy) Reset(systemPrompt string, tokenBudget int) {
 	s.lastWSChosen = nil
 	s.lastWSText = ""
 	s.lastWSToks = 0
+	s.epochCommitStart = 0
+	s.epochCounter = 0
+	s.cumEvictRent = 0
+	s.prevRecentStart = 0
+	s.prevFreezeBoundary = 0
+	s.prevRecentToks = 0
+	s.prevWSToks = 0
+	s.prevBuiltTurns = 0
+	s.calibrator = TokenCalibrator{}
+	s.heavyFolded = make(map[int]bool)
+}
+
+// ObserveAPIUsage updates closed-loop marginal token calibration from observed API input_tokens.
+func (s *ExperimentalStrategy) ObserveAPIUsage(estTotalTokens, actualInputTokens int) {
+	if !s.cfg.EnableCalibration {
+		return
+	}
+	s.calibrator.RecordObservedInputTokens(estTotalTokens, actualInputTokens)
+}
+
+// Calibrator returns a snapshot of the closed-loop token calibration state.
+func (s *ExperimentalStrategy) Calibrator() TokenCalibrator {
+	return s.calibrator
+}
+
+func (s *ExperimentalStrategy) resolveTurnHeavy(turnIdx, heavyThresh int, heavyScale, rho float64) bool {
+	st := s.turns[turnIdx]
+	if st.turn.Role != "tool" {
+		return false
+	}
+	mode := s.cfg.HeavyReevalMode
+	if mode == "" {
+		mode = HeavyModeFrozen
+	}
+	if mode == HeavyModeDynamic {
+		return isHeavyObservationScaled(st.tokens, heavyThresh, heavyScale)
+	}
+	if prev, seen := s.heavyFolded[turnIdx]; seen {
+		if prev {
+			return true
+		}
+		if mode == HeavyModeHysteresis {
+			// Hysteresis band (+25%) or critical spatial pressure (>= 0.88) allows safe retroactive folding.
+			hystThresh := int(float64(heavyThresh) * 1.25)
+			if isHeavyObservationScaled(st.tokens, hystThresh, heavyScale) || (rho >= 0.88 && isHeavyObservationScaled(st.tokens, heavyThresh, heavyScale)) {
+				s.heavyFolded[turnIdx] = true
+				return true
+			}
+		}
+		return false
+	}
+	val := isHeavyObservationScaled(st.tokens, heavyThresh, heavyScale)
+	s.heavyFolded[turnIdx] = val
+	return val
 }
 
 func (s *ExperimentalStrategy) OnTurn(turn dataset.Turn) error {
@@ -172,11 +256,129 @@ func (s *ExperimentalStrategy) BuildPrompt(query string, atTurn int) (PromptAsse
 	if recentStart < 0 {
 		recentStart = 0
 	}
+	freezeBoundary := recentStart
 	var recentBuf strings.Builder
 	recentTokens := 0
 	var recentIDs []string
 	inRecentVerbatim := make([]bool, n)
-	if s.variant.useEpochMask && s.cfg.Epoch > 1 {
+
+	heavyThresh := resolveHeavyThreshold(s.cfg.HeavyTokens)
+	heavyDigest := s.cfg.HeavyDigestTokens
+	if heavyDigest <= 0 {
+		heavyDigest = 420
+	}
+
+	if s.variant.cleanEpochWindow && s.variant.useEpochMask {
+		// Clean append-only Epoch windowing (eliminates mid-epoch double-break bug).
+		candNewStart := n - s.cfg.RecentWindow
+		if candNewStart < 0 {
+			candNewStart = 0
+		}
+
+		// Estimate spatial pressure and evaluate post-consumption heavy-hitter folding status.
+		heavyScale := 1.0
+		if s.cfg.EnableCalibration {
+			heavyScale = s.calibrator.EffectiveScale()
+		}
+		rawRecentSum := 0
+		for i := s.epochCommitStart; i < n; i++ {
+			rawRecentSum += s.turns[i].tokens
+		}
+		pressureRecent := rawRecentSum
+		if s.cfg.EnableCalibration && (s.calibrator.LastObservedInputTokens > 0 || heavyScale > 1.0) {
+			sysBase := tokenizer.Count(s.systemPrompt) + s.cfg.BaseToolsTokens
+			calFull := s.calibrator.CalibrateContextTokens(sysBase + s.prevWSToks + rawRecentSum)
+			if calAdj := calFull - sysBase - s.prevWSToks; calAdj > pressureRecent {
+				pressureRecent = calAdj
+			}
+		}
+		softRatio := s.cfg.SoftWindowRatio
+		if softRatio <= 0 {
+			softRatio = 2.0
+		}
+		wSoft := math.Max(float64(s.tokenBudget), softRatio*float64(s.tokenBudget))
+		rho := float64(pressureRecent) / math.Max(1.0, wSoft)
+
+		isHeavyTurn := make(map[int]bool)
+		curRecentToks := 0
+		deltaEvict := 0
+		for i := s.epochCommitStart; i < n; i++ {
+			st := s.turns[i]
+			tk := st.tokens
+			if s.variant.useHeavyAdmission && st.turn.Role == "tool" && i < n-2 {
+				if s.resolveTurnHeavy(i, heavyThresh, heavyScale, rho) {
+					isHeavyTurn[i] = true
+					tk = heavyDigest
+				}
+			}
+			curRecentToks += tk
+			if i < candNewStart {
+				deltaEvict += tk
+			}
+		}
+		pressureToks := curRecentToks
+		if s.cfg.EnableCalibration && (s.calibrator.LastObservedInputTokens > 0 || heavyScale > 1.0) {
+			sysBase := tokenizer.Count(s.systemPrompt) + s.cfg.BaseToolsTokens
+			calFull := s.calibrator.CalibrateContextTokens(sysBase + s.prevWSToks + curRecentToks)
+			if calAdj := calFull - sysBase - s.prevWSToks; calAdj > pressureToks {
+				pressureToks = calAdj
+			}
+		}
+
+		if candNewStart > s.epochCommitStart {
+			doCommit := false
+			if s.variant.useMassClock {
+				// Lebesgue Token-Mass Clock + 2-competitive Ski-Rental cumulative rent.
+				s.cumEvictRent += 0.10 * float64(deltaEvict)
+				if n-s.epochCommitStart >= s.cfg.RecentWindow+2 {
+					lInv := s.prevWSToks + s.prevRecentToks
+					doCommit, _ = shouldCommitEpoch(deltaEvict, lInv, pressureToks, s.tokenBudget, s.epochCommitStart, s.cumEvictRent, true, s.cfg)
+				}
+			} else if s.variant.useSkiRentalGate {
+				// Fixed-stride checkpoint gated by Ski-Rental break-even & Lyapunov drift.
+				epochStep := s.cfg.Epoch
+				if epochStep <= 1 {
+					epochStep = 8
+				}
+				if n-s.epochCommitStart >= epochStep {
+					lInv := s.prevWSToks + s.prevRecentToks
+					doCommit, _ = shouldCommitEpoch(deltaEvict, lInv, pressureToks, s.tokenBudget, s.epochCommitStart, 0, false, s.cfg)
+				}
+			} else {
+				// E4-Clean: fixed stride, clean single-break window.
+				epochStep := s.cfg.Epoch
+				if epochStep <= 1 {
+					epochStep = 8
+				}
+				if n-s.epochCommitStart >= epochStep {
+					doCommit = true
+				}
+			}
+
+			if doCommit {
+				s.epochCommitStart = candNewStart
+				s.epochCounter++
+				s.cumEvictRent = 0
+			}
+		}
+		recentStart = s.epochCommitStart
+		freezeBoundary = s.epochCommitStart
+
+		for i := recentStart; i < n; i++ {
+			st := s.turns[i]
+			override := ""
+			if isHeavyTurn[i] {
+				override = condenseStructural(st.turn, heavyDigest)
+			}
+			line := formatTurn(st.turn, override)
+			recentBuf.WriteString(line)
+			recentTokens += tokenizer.Count(line)
+			if override == "" {
+				inRecentVerbatim[i] = true
+				recentIDs = append(recentIDs, st.turn.EntryID)
+			}
+		}
+	} else if s.variant.useEpochMask && s.cfg.Epoch > 1 {
 		// In Epoch-frozen mode, keep an append-only block from the latest epoch checkpoint
 		// (frozen older tool outputs in prior epochs stay masked; current epoch stays verbatim).
 		epochStep := s.cfg.Epoch
@@ -188,7 +390,7 @@ func (s *ExperimentalStrategy) BuildPrompt(query string, atTurn int) (PromptAsse
 			epochStart -= epochStep
 		}
 		recentStart = epochStart
-		freezeBoundary := ((n - 1) / epochStep) * epochStep
+		freezeBoundary = ((n - 1) / epochStep) * epochStep
 		for i := recentStart; i < n; i++ {
 			st := s.turns[i]
 			override := ""
@@ -230,7 +432,9 @@ func (s *ExperimentalStrategy) BuildPrompt(query string, atTurn int) (PromptAsse
 	}
 
 	curEpoch := 0
-	if s.cfg.Epoch > 0 && n > 0 {
+	if s.variant.cleanEpochWindow {
+		curEpoch = s.epochCounter
+	} else if s.cfg.Epoch > 0 && n > 0 {
 		curEpoch = (n - 1) / s.cfg.Epoch
 	}
 	var chosen []algo.Candidate
@@ -253,10 +457,11 @@ func (s *ExperimentalStrategy) BuildPrompt(query string, atTurn int) (PromptAsse
 			bm25Norm = algo.NormalizeMinMax(s.bm25.Score(query))
 		}
 
+		var qEnts []string
 		var graphNorm []float64
 		hasQueryEntities := false
 		if s.variant.useGraph {
-			qEnts := s.entExt.ExtractQuery(query)
+			qEnts = s.entExt.ExtractQuery(query)
 			hasQueryEntities = s.graph.CountMatchedEntities(qEnts) > 0
 			seedStart := n - s.cfg.RecentWindow
 			if seedStart < 0 {
@@ -392,6 +597,31 @@ func (s *ExperimentalStrategy) BuildPrompt(query string, atTurn int) (PromptAsse
 			recallBudget = minRecallBudget
 		}
 
+		// In heavy-admission mode, condense top truly-oversized WorkingSet candidates (> 50% recallBudget)
+		// into query-salient verbatim passages on real queries so multi-thousand-token dumps neither blow
+		// recallBudget nor bloat continuation turns.
+		var candOverrides map[int]string
+		if s.variant.useHeavyAdmission && query != "continue" && len(cands) > 0 {
+			candOverrides = make(map[int]string)
+			oversizeCutoff := recallBudget / 2
+			if oversizeCutoff < heavyDigest+200 {
+				oversizeCutoff = heavyDigest + 200
+			}
+			limit := len(cands)
+			if limit > 20 {
+				limit = 20
+			}
+			for ci := 0; ci < limit; ci++ {
+				if cands[ci].Tokens > oversizeCutoff {
+					passage, pToks := extractQuerySalientPassage(s.turns[cands[ci].TurnIdx].turn, query, qEnts, heavyDigest)
+					if pToks > 0 && pToks < cands[ci].Tokens {
+						candOverrides[cands[ci].TurnIdx] = passage
+						cands[ci].Tokens = pToks
+					}
+				}
+			}
+		}
+
 		switch {
 		case s.variant.useKDPP:
 			chosen = algo.SelectBudgetedKDPP(cands, recallBudget, s.cfg.Eta)
@@ -414,7 +644,7 @@ func (s *ExperimentalStrategy) BuildPrompt(query string, atTurn int) (PromptAsse
 		for _, c := range chosen {
 			wsToks += c.Tokens
 		}
-		wsText = formatWorkingSet(chosen, s.turns)
+		wsText = formatWorkingSetWithOverrides(chosen, s.turns, candOverrides)
 		if s.variant.useEpochMask {
 			s.lastWSQuery = query
 			s.lastWSEpoch = curEpoch
@@ -455,12 +685,34 @@ func (s *ExperimentalStrategy) BuildPrompt(query string, atTurn int) (PromptAsse
 	selectedIDs := uniqueAppend(nil, activeLedgerIDs...)
 	selectedIDs = uniqueAppend(selectedIDs, pollutedIDs...)
 
+	// Audit Epoch switch ROI against previous BuildPrompt state.
+	epochSwitched := false
+	epochSaved := 0
+	epochInvalidated := 0
+	if s.variant.useEpochMask && s.prevBuiltTurns > 0 && (recentStart != s.prevRecentStart || freezeBoundary != s.prevFreezeBoundary) {
+		epochSwitched = true
+		addedToks := 0
+		for i := s.prevBuiltTurns; i < n; i++ {
+			addedToks += s.turns[i].tokens
+		}
+		epochInvalidated = s.prevWSToks + s.prevRecentToks
+		epochSaved = (s.prevRecentToks + addedToks - recentTokens) - (wsToks - s.prevWSToks)
+	}
+	s.prevRecentStart = recentStart
+	s.prevFreezeBoundary = freezeBoundary
+	s.prevRecentToks = recentTokens
+	s.prevWSToks = wsToks
+	s.prevBuiltTurns = n
+
 	asm := PromptAssembly{
-		Segments:         segs,
-		SelectedEntryIDs: selectedIDs,
-		PollutedEntryIDs: pollutedIDs,
-		WorkingSetTokens: wsToks,
-		WorkingSetCands:  chosen,
+		Segments:               segs,
+		SelectedEntryIDs:       selectedIDs,
+		PollutedEntryIDs:       pollutedIDs,
+		WorkingSetTokens:       wsToks,
+		WorkingSetCands:        chosen,
+		EpochSwitched:          epochSwitched,
+		EpochSavedTokens:       epochSaved,
+		EpochInvalidatedTokens: epochInvalidated,
 	}
 	return asm, BuildMetrics{TotalMs: float64(time.Since(start).Microseconds()) / 1000.0}, nil
 }
