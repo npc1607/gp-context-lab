@@ -7,14 +7,19 @@ import (
 )
 
 // Encode splits text into deterministic subword-like chunks and hashes each chunk to an integer ID.
-// This provides reproducible token counts and exact token-level LCP matching with zero external dependencies.
+// It mirrors gp's code-density symbol-aware token granularity per line (preserving strict turn/line prefix LCP):
+//   - ASCII alnum: ~4 chars/token
+//   - ASCII whitespace: ~6 chars/token
+//   - ASCII symbols/punctuation: ~3/4 token per symbol
+//   - Non-ASCII (e.g., CJK): ~2/3 token per rune
 func Encode(text string) []int {
 	if text == "" {
 		return nil
 	}
 	tokens := make([]int, 0, len(text)/3+1)
 	var cur strings.Builder
-	flush := func() {
+	var spaceRun, symCount, nonASCIICount int
+	flushWord := func() {
 		if cur.Len() == 0 {
 			return
 		}
@@ -33,28 +38,83 @@ func Encode(text string) []int {
 		}
 		tokens = append(tokens, hashToken(s))
 	}
+	flushSpace := func() {
+		if spaceRun == 0 {
+			return
+		}
+		nTok := (spaceRun + 5) / 6
+		for i := 0; i < nTok; i++ {
+			tokens = append(tokens, hashToken("sp"))
+		}
+		spaceRun = 0
+	}
 
 	for _, r := range text {
 		switch {
 		case r <= unicode.MaxASCII && (unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'):
+			flushSpace()
 			cur.WriteRune(r)
-		case unicode.Is(unicode.Han, r):
-			flush()
-			tokens = append(tokens, int(r)|0x40000000)
-		case unicode.IsSpace(r):
-			flush()
+		case r == '\n':
+			flushWord()
+			flushSpace()
+			tokens = append(tokens, hashToken("\n"))
+			// Reset sub-line modulo counters at newline boundaries so appending new lines/turns never alters prior prefix tokens.
+			symCount = 0
+			nonASCIICount = 0
+		case r <= unicode.MaxASCII && unicode.IsSpace(r):
+			flushWord()
+			spaceRun++
+		case r >= 0x80:
+			flushWord()
+			flushSpace()
+			nonASCIICount++
+			if nonASCIICount%3 != 0 {
+				tokens = append(tokens, int(r)|0x40000000)
+			}
 		default:
-			flush()
-			tokens = append(tokens, hashToken(string(r)))
+			flushWord()
+			flushSpace()
+			symCount++
+			if symCount%4 != 0 {
+				tokens = append(tokens, hashToken(string(r)))
+			}
 		}
 	}
-	flush()
+	flushWord()
+	flushSpace()
 	return tokens
 }
 
-// Count returns the estimated token length of text.
+// Count returns the estimated token length of text (aligned with Encode for exact simulator consistency).
 func Count(text string) int {
 	return len(Encode(text))
+}
+
+// EstimateCodeAware mirrors gp's EstimateTextTokens for Go/SQL/JSON/CJK mixed text.
+func EstimateCodeAware(text string) int {
+	if text == "" {
+		return 0
+	}
+	var asciiWord, asciiSpace, asciiSym, nonASCIICount int
+	for _, r := range text {
+		if r >= 0x80 {
+			nonASCIICount++
+			continue
+		}
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_':
+			asciiWord++
+		case r == ' ' || r == '\t' || r == '\n' || r == '\r':
+			asciiSpace++
+		default:
+			asciiSym++
+		}
+	}
+	tokens := (asciiWord+3)/4 + (asciiSpace+5)/6 + (asciiSym*3+3)/4 + (nonASCIICount*2+2)/3
+	if tokens < 1 {
+		return 1
+	}
+	return tokens
 }
 
 // PadTokens builds a deterministic synthetic token sequence of length n (used to simulate base tool schemas).

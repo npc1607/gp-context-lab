@@ -32,6 +32,44 @@ func (s *Simulator) Reset() {
 	s.hasPrev = false
 }
 
+// ComputeTurnStats computes exact cache hit/write/uncached counts and Anthropic/OpenAI costs
+// given total prompt tokens and Longest Common Prefix (LCP) tokens with the preceding request.
+func ComputeTurnStats(total, lcp, minCacheTokens int) TurnCacheStats {
+	if minCacheTokens <= 0 {
+		minCacheTokens = 1024
+	}
+	if lcp < 0 {
+		lcp = 0
+	}
+	if lcp > total {
+		lcp = total
+	}
+	readToks := 0
+	if lcp >= minCacheTokens {
+		readToks = lcp
+	}
+	uncached := total - readToks
+
+	// Anthropic-style cache write adds +0.25x (total 1.25x) on newly written cache tokens.
+	writeToks := 0
+	if total >= minCacheTokens && uncached > 0 {
+		writeToks = uncached
+	}
+
+	anthropicCost := float64(uncached)*1.0 + float64(writeToks)*0.25 + float64(readToks)*0.10
+	openAICost := float64(uncached)*1.0 + float64(readToks)*0.25
+
+	return TurnCacheStats{
+		TotalInputTokens: total,
+		LCPTokens:        lcp,
+		CacheReadTokens:  readToks,
+		CacheWriteTokens: writeToks,
+		UncachedTokens:   uncached,
+		AnthropicCost:    anthropicCost,
+		OpenAICost:       openAICost,
+	}
+}
+
 // Step evaluates a serialized prompt token sequence against the immediately preceding request.
 func (s *Simulator) Step(tokens []int) TurnCacheStats {
 	total := len(tokens)
@@ -49,33 +87,10 @@ func (s *Simulator) Step(tokens []int) TurnCacheStats {
 		}
 	}
 
-	readToks := 0
-	if lcp >= s.MinCacheTokens {
-		readToks = lcp
-	}
-	uncached := total - readToks
-
-	// Anthropic-style cache write applies to the newly cacheable prefix extension beyond readToks.
-	writeToks := 0
-	if total >= s.MinCacheTokens && uncached > 0 {
-		writeToks = uncached
-	}
-
-	anthropicCost := float64(uncached)*1.0 + float64(writeToks)*0.25 + float64(readToks)*0.10
-	// Wait: uncached already charged 1.0x; write premium adds +0.25x (total 1.25x) on newly written cache tokens.
-	// When writeToks == 0 (below threshold), cost is uncached*1.0.
-	openAICost := float64(uncached)*1.0 + float64(readToks)*0.25
+	stats := ComputeTurnStats(total, lcp, s.MinCacheTokens)
 
 	s.prevTokens = append(s.prevTokens[:0], tokens...)
 	s.hasPrev = true
 
-	return TurnCacheStats{
-		TotalInputTokens: total,
-		LCPTokens:        lcp,
-		CacheReadTokens:  readToks,
-		CacheWriteTokens: writeToks,
-		UncachedTokens:   uncached,
-		AnthropicCost:    anthropicCost,
-		OpenAICost:       openAICost,
-	}
+	return stats
 }
