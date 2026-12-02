@@ -113,7 +113,7 @@ E4-A | SuiteD%=0.0%   | TokDrop=87.7% | CacheHit%=78.6% | CostDrop=63.6% | p95=2
 - **回流校准**：参照 [`gp/internal/core/compaction/tokens.go`](https://github.com/npc1607/gp/blob/e20e8c5/internal/core/compaction/tokens.go) 将实验仓分词估算器更新为代码/符号感知加权（ASCII 词元 `4 B/tok`、空白 `6 B/tok`、ASCII 标点/代码符号按 **`3/4` token** 加权、非 ASCII 按 `2/3` 加权，按行边界隔离以保持严格前缀 LCP），并将 `E4-Apex` 默认 `HeavyTokens` 下修为 **`2400`**（严格高于 `1200` 负收益红线且稳定捕获 `8KB` 代码工具输出）。
 
 ### 7.2 闭环 `input_tokens` 边际 EMA 校准与 180k 高压验证
-- **生产实测**：受上游隐藏提示词偏置与分词倍率差影响，生产中观测到 **`local est = 87,460` vs `API input_tokens = 116,660`**（边际 `token_scale = 1.1034`）。若不做闭环校准，计算出的 $\rho = 87{,}460 / 144{,}000 = 0.607$ 会被误判留在 Lyapunov 死区（$\le 0.70$），而校准后真实占用率 $\rho = 116{,}660 / 144{,}000 = \mathbf{0.810}$ 正常激活高压泄压曲线。
+- **生产实测**：受上游隐藏提示词偏置与分词倍率差影响，生产中观测到 **`local est = 87,460` vs `API input_tokens = 116,660`**（边际 `token_scale = 1.1034`）。若不做闭环校准，计算出的 $\rho = 87{,}460 / 144{,}000 = 0.607$ 会被误判留在 Lyapunov 死区（小于等于 `0.70`），而校准后真实占用率 $\rho = 116{,}660 / 144{,}000 = \mathbf{0.810}$ 正常激活高压泄压曲线。
 - **回流实验（7 条真实轨迹 `--ablate-calibration`）**：在仿真器加入偏置 + 边际倍率噪声（`bias=1500, scale=1.1034x` 与 `bias=2500, scale=1.25x`）后，开启闭环 EMA 校准（参照 [`gp/internal/agent/compact.go`](https://github.com/npc1607/gp/blob/e20e8c5/internal/agent/compact.go) `RecordObservedInputTokens` 与 [`gp/internal/agent/observation.go`](https://github.com/npc1607/gp/blob/e20e8c5/internal/agent/observation.go) `CalibrateContextTokens`）：
   - `scale=1.1034x` 下：`SuiteD%` 由 `66.7%` 升至 **`70.5%`**，`TokDrop` 由 `79.6%` 升至 **`81.2%`**，`OAIDp` 由 `71.5%` 升至 **`72.6%`**，`Neg/Sw = 0/84`；
   - `scale=1.25x` 下：`SuiteD%` 由 `66.7%` 升至 **`69.2%`**，`TokDrop` 升至 **`82.5%`**，`OAIDp` 升至 **`73.5%`**，证实闭环校准在高压下平滑恢复了泄压能力。
